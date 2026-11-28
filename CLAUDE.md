@@ -115,6 +115,13 @@ not be able to overlook a run that collapsed to one sample. `unique_by_wave`
 exists because a wave can answer successfully and still add zero new URLs —
 measured at 0 of 6 on one live query and 2 of 6 on another.
 
+API engines (`marginalia`, `brave`, `searxng`) are single-sample: one request to
+one index, reported as wave `<name>:A`. They are configured by environment
+variable and `--engines auto` includes only the configured ones. Mojeek's API
+was considered but its response format could not be verified from public docs,
+so it is not implemented. Do not add engines that need scraping, bot-challenge
+bypass or a ToS violation. WebSearch is deliberately not an engine here.
+
 To add a new engine:
 
 1. Write a `search_<engine>(query, limit) -> dict` function returning

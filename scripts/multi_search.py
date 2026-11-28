@@ -25,6 +25,17 @@ host-side fetch service: no key, no anti-bot layer, so it answers when every
 scraper is blocked. It indexes papers and encyclopedia articles rather than
 the open web, so it widens a pool — it does not replace one.
 
+`marginalia`, `brave` and `searxng` are official-API engines that do not
+depend on ddgs scraping. Each is one independent index, queried through the
+operator's own credential (env var) over the vendor's documented API, so none
+needs an anti-bot workaround:
+  marginalia  MARGINALIA_API_KEY (free for non-commercial use by email; the
+              shared key `public` works but is rate-limited), CC-BY-NC-SA.
+  brave       BRAVE_API_KEY (paid, metered; check Brave's terms on storage).
+  searxng     SEARXNG_URL of an instance you run or are permitted to use, with
+              `format=json` enabled in its settings.
+The default engine set `auto` is ddg plus whichever of these is configured.
+
 Every wave and every health probe retries with jittered backoff. ddgs
 reports a blocked engine and a genuine zero-hit query identically, and the
 live backend set flaps between probes minutes apart, so a share of failures
@@ -53,13 +64,17 @@ Output:
 
 import argparse
 import json
+import os
 import random
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
+from collections.abc import Callable
 
-SUPPORTED_ENGINES = {"ddg", "scholarly"}
+SUPPORTED_ENGINES = {"ddg", "scholarly", "marginalia", "brave", "searxng"}
 
 # Engines excluded from the default set. They are real text backends, but
 # an encyclopedia is not a comparable source to a web index for most
@@ -415,6 +430,126 @@ def search_scholarly(query: str, limit: int) -> dict:
     )
 
 
+# Official-API engines. One request to one independent index, so each is a
+# single sample: coverage records it as one wave and `merge_coverage` counts
+# it toward the two-sample floor alongside the other engines.
+API_ENGINES = {
+    # name: env var that configures it
+    "marginalia": "MARGINALIA_API_KEY",
+    "brave": "BRAVE_API_KEY",
+    "searxng": "SEARXNG_URL",
+}
+USER_AGENT = "cited-research-skill/0.1 (research tooling; official API client)"
+
+
+def _get_json(url: str, headers: dict[str, str]) -> dict:
+    """GET a vendor API and parse JSON. Raises on HTTP errors (429 included)."""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "application/json", **headers}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(
+            f"HTTP {e.code} from {urllib.parse.urlsplit(url).netloc}"
+        ) from e
+
+
+def parse_marginalia(payload: dict) -> list[dict]:
+    return [
+        {
+            "url": r["url"],
+            "title": r.get("title", ""),
+            "snippet": r.get("description", ""),
+        }
+        for r in payload.get("results") or []
+        if r.get("url")
+    ]
+
+
+def parse_brave(payload: dict) -> list[dict]:
+    return [
+        {
+            "url": r["url"],
+            "title": _strip_tags(r.get("title", "")),
+            # Brave wraps matched terms in <strong>.
+            "snippet": _strip_tags(r.get("description", "")),
+        }
+        for r in (payload.get("web") or {}).get("results") or []
+        if r.get("url")
+    ]
+
+
+def parse_searxng(payload: dict) -> list[dict]:
+    return [
+        {"url": r["url"], "title": r.get("title", ""), "snippet": r.get("content", "")}
+        for r in payload.get("results") or []
+        if r.get("url")
+    ]
+
+
+def _api_request(
+    name: str, query: str, limit: int
+) -> tuple[str, dict, Callable[[dict], list[dict]]]:
+    """Return (url, headers, parser) for an API engine; raises if unconfigured."""
+    q = urllib.parse.quote(query, safe="")
+    if name == "marginalia":
+        key = os.environ.get("MARGINALIA_API_KEY") or "public"
+        count = min(limit, 100)
+        url = f"https://api2.marginalia-search.com/search?query={q}&count={count}"
+        return url, {"API-Key": key}, parse_marginalia
+    if name == "brave":
+        brave_key = os.environ.get("BRAVE_API_KEY")
+        if not brave_key:
+            raise RuntimeError("BRAVE_API_KEY is not set")
+        count = min(limit, 20)
+        url = f"https://api.search.brave.com/res/v1/web/search?q={q}&count={count}"
+        return url, {"X-Subscription-Token": brave_key}, parse_brave
+    base = os.environ.get("SEARXNG_URL", "").rstrip("/")
+    if not base:
+        raise RuntimeError("SEARXNG_URL is not set")
+    return f"{base}/search?q={q}&format=json", {}, parse_searxng
+
+
+def search_api(name: str, query: str, limit: int) -> dict:
+    """Query one official-API engine, same return contract as search_ddg."""
+    label = f"{name}:A"
+
+    # Raises straight away when the credential is missing — retrying cannot fix it.
+    url, headers, parser = _api_request(name, query, limit)
+    try:
+        hits, err = with_retry(lambda: parser(_get_json(url, headers)), name), ""
+    except RuntimeError as e:
+        hits, err = [], str(e)[:200]
+    results = [{**h, "wave": label, "backends": name} for h in hits[:limit]]
+    ok = [label] if results else []
+    return {
+        "results": results,
+        "coverage": {
+            "waves_ok": ok,
+            "waves_failed": (
+                [] if ok else [{"wave": label, "backends": name, "error": err}]
+            ),
+            "wave_a_backends": name,
+            "wave_b_backends": "",
+            "independent_samples": len(ok),
+            "single_wave": len(ok) == 1,
+            "returned_by_wave": {label: len(results)} if ok else {},
+        },
+    }
+
+
+def configured_engines() -> list[str]:
+    """`auto`: ddg plus every API engine whose credential is set.
+
+    Marginalia counts only with its own key — the shared `public` key is
+    reachable by explicit `--engines marginalia` but is too rate-limited to
+    be a silent default.
+    """
+    return ["ddg"] + [n for n, env in API_ENGINES.items() if os.environ.get(env)]
+
+
 def merge_coverage(per_engine: dict[str, dict]) -> dict:
     """Combine per-engine coverage into one payload.
 
@@ -470,6 +605,9 @@ def wave_contribution(results: list[dict]) -> dict:
 ENGINE_FUNCTIONS = {
     "ddg": search_ddg,
     "scholarly": search_scholarly,
+    **{
+        name: (lambda q, n, _name=name: search_api(_name, q, n)) for name in API_ENGINES
+    },
 }
 
 
@@ -573,8 +711,10 @@ def main():
     parser.add_argument("--query", help="Search query string")
     parser.add_argument(
         "--engines",
-        default="ddg",
-        help="Comma-separated engine list (default: ddg). `scholarly` adds "
+        default="auto",
+        help="Comma-separated engine list (default: auto = ddg plus every "
+        "API engine whose env var is set: marginalia, brave, searxng). "
+        "`scholarly` adds "
         "OpenAlex, Crossref and Wikipedia full-text via the fetch service — "
         "keyless and not anti-bot defended, so it still answers when the "
         "ddgs scrapers are blocked. Opt-in: it indexes papers, not the open "
@@ -606,6 +746,10 @@ def main():
         parser.error("--query is required unless --health")
 
     engines = [e.strip() for e in args.engines.split(",")]
+    if "auto" in engines:
+        engines = [e for e in engines if e != "auto"] + [
+            e for e in configured_engines() if e not in engines
+        ]
     unknown = set(engines) - SUPPORTED_ENGINES
     if unknown:
         print(f"Error: unknown engine(s): {', '.join(unknown)}", file=sys.stderr)

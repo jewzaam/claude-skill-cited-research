@@ -765,3 +765,99 @@ class TestMergeCoverage:
         )
         assert merged["single_wave"] is True
         assert merged["independent_samples"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Official-API engines (marginalia, brave, searxng)
+# ---------------------------------------------------------------------------
+
+
+class TestApiEngines:
+    def test_parse_marginalia(self):
+        out = multi_search.parse_marginalia(
+            {
+                "results": [
+                    {"url": "https://a.example", "title": "T", "description": "D"},
+                    {"title": "no url"},
+                ]
+            }
+        )
+        assert out == [{"url": "https://a.example", "title": "T", "snippet": "D"}]
+
+    def test_parse_brave_strips_highlight_markup(self):
+        out = multi_search.parse_brave(
+            {
+                "web": {
+                    "results": [
+                        {
+                            "url": "https://b.example",
+                            "title": "T",
+                            "description": "a <strong>hit</strong>",
+                        }
+                    ]
+                }
+            }
+        )
+        assert out[0]["snippet"] == "a hit"
+
+    def test_parse_searxng_and_empty_payloads(self):
+        out = multi_search.parse_searxng(
+            {"results": [{"url": "https://c.example", "content": "C"}]}
+        )
+        assert out == [{"url": "https://c.example", "title": "", "snippet": "C"}]
+        for parser in (
+            multi_search.parse_marginalia,
+            multi_search.parse_brave,
+            multi_search.parse_searxng,
+        ):
+            assert parser({}) == []
+
+    def test_brave_requires_key_without_retrying(self, monkeypatch):
+        monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+        with pytest.raises(RuntimeError, match="BRAVE_API_KEY"):
+            multi_search.search_api("brave", "q", 5)
+
+    def test_brave_sends_token_header_and_labels_wave(self, monkeypatch):
+        monkeypatch.setenv("BRAVE_API_KEY", "k")
+        seen = {}
+
+        def fake(url, headers):
+            seen.update(url=url, headers=headers)
+            return {
+                "web": {
+                    "results": [
+                        {"url": "https://b.example", "title": "t", "description": "d"}
+                    ]
+                }
+            }
+
+        monkeypatch.setattr(multi_search, "_get_json", fake)
+        out = multi_search.search_api("brave", "a b", 5)
+        assert seen["headers"] == {"X-Subscription-Token": "k"}
+        assert "q=a%20b" in seen["url"]
+        assert out["results"][0]["wave"] == "brave:A"
+        assert out["coverage"]["waves_ok"] == ["brave:A"]
+
+    def test_http_failure_is_a_failed_wave_not_a_crash(self, monkeypatch):
+        monkeypatch.delenv("MARGINALIA_API_KEY", raising=False)
+
+        def boom(url, headers):
+            raise RuntimeError("HTTP 429 from api2.marginalia-search.com")
+
+        monkeypatch.setattr(multi_search, "_get_json", boom)
+        out = multi_search.search_api("marginalia", "q", 5)
+        assert out["results"] == []
+        assert "429" in out["coverage"]["waves_failed"][0]["error"]
+
+    def test_marginalia_defaults_to_public_key(self, monkeypatch):
+        monkeypatch.delenv("MARGINALIA_API_KEY", raising=False)
+        _url, headers, _p = multi_search._api_request("marginalia", "q", 5)
+        assert headers == {"API-Key": "public"}
+
+    def test_auto_adds_only_configured_engines(self, monkeypatch):
+        for env in multi_search.API_ENGINES.values():
+            monkeypatch.delenv(env, raising=False)
+        assert multi_search.configured_engines() == ["ddg"]
+        monkeypatch.setenv("SEARXNG_URL", "http://localhost:8080")
+        monkeypatch.setenv("BRAVE_API_KEY", "k")
+        assert multi_search.configured_engines() == ["ddg", "brave", "searxng"]
