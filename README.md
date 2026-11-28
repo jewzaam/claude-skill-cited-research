@@ -105,6 +105,22 @@ returned 3/8 and then 2/9 alive. Run `--health` at the start of a session
 and pass the survivors to `--backends`. Expect that mix to shift; the point of naming several backends is
 that it does not matter which ones are up.
 
+### Engines that do not depend on ddgs scraping
+
+`ddgs` scrapes engines that defend themselves, so the whole set can go dark
+for weeks. `multi_search.py` also speaks to three official APIs, each a
+separate index reached with your own credential (no anti-bot evasion):
+
+| Engine | Configure | Notes |
+|--------|-----------|-------|
+| `marginalia` | `MARGINALIA_API_KEY` | Free for non-commercial use: [request a key by email](https://about.marginalia-search.com/article/api/). The shared `public` key works for trials but is rate-limited (HTTP 429). Results are CC-BY-NC-SA. |
+| `brave` | `BRAVE_API_KEY` | Paid, metered (card required; no free tier as of 2026 per third-party reports). Read Brave's terms on storing results first. |
+| `searxng` | `SEARXNG_URL` | An instance you run (or may use) with `format: json` enabled. Public instances mostly disable JSON or challenge bots; do not work around that. |
+
+The default `--engines auto` is `ddg` plus every engine above whose variable is
+set. `--engines marginalia` (etc.) selects them explicitly. WebSearch stays
+banned; see `CLAUDE.md`.
+
 Do **not** try to route search through the fetch service instead. These
 engines answer a plain `urllib`/curl GET with an anti-bot challenge page
 (HTTP 202, zero results) regardless of User-Agent — verified from the same
