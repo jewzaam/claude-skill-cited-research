@@ -800,6 +800,18 @@ class TestApiEngines:
         )
         assert out[0]["snippet"] == "a hit"
 
+    def test_parse_brave_unescapes_entities(self):
+        out = multi_search.parse_brave(
+            {
+                "web": {
+                    "results": [
+                        {"url": "https://b.example", "description": "doesn&#x27;t"}
+                    ]
+                }
+            }
+        )
+        assert out[0]["snippet"] == "doesn't"
+
     def test_parse_searxng_and_empty_payloads(self):
         out = multi_search.parse_searxng(
             {"results": [{"url": "https://c.example", "content": "C"}]}
