@@ -873,3 +873,43 @@ class TestApiEngines:
         monkeypatch.setenv("SEARXNG_URL", "http://localhost:8080")
         monkeypatch.setenv("BRAVE_API_KEY", "k")
         assert multi_search.configured_engines() == ["ddg", "brave", "searxng"]
+
+
+class TestRetryEmpty:
+    def test_retry_empty_false_returns_empty_without_resend(self):
+        calls = []
+        assert (
+            multi_search.with_retry(
+                lambda: calls.append(1) or [], "x", retry_empty=False
+            )
+            == []
+        )
+        assert len(calls) == 1
+
+
+def test_health_counts_api_engines(monkeypatch, capsys):
+    monkeypatch.setattr(multi_search, "configured_engines", lambda: ["ddg", "brave"])
+    monkeypatch.setattr(
+        multi_search,
+        "search_api",
+        lambda n, q, limit: {"results": [{"url": "u"}], "coverage": {}},
+    )
+    monkeypatch.setattr(multi_search, "text_backends", lambda: ["alpha"])
+
+    class FakeDDGS:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def text(self, q, max_results, backend):
+            if backend == "alpha":
+                return [{"href": "https://a"}]
+            raise RuntimeError("blocked")
+
+    monkeypatch.setitem(sys.modules, "ddgs", type(sys)("ddgs"))
+    sys.modules["ddgs"].DDGS = FakeDDGS
+    monkeypatch.setattr(multi_search, "_sleep_backoff", lambda a: None)
+    assert multi_search.run_health() == 0
+    assert "alive: 2/2" in capsys.readouterr().out
