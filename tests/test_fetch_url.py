@@ -740,3 +740,24 @@ def test_check_exits_3_when_a_required_dependency_is_missing(
         with pytest.raises(SystemExit) as exc:
             fetch_url.main()
     assert exc.value.code == 3
+
+
+def test_cookie_shell_is_failed():
+    html = (
+        "<html><body>"
+        + "<p>We use cookies to improve your experience. Accept all cookies to continue browsing this site today.</p>"
+        * 3
+        + "</body></html>"
+    )
+    out = fetch_url.render("http://x", "OK", "text/html", html.encode())
+    assert "# Status: FAILED" in out
+
+
+def test_fetch_timeout_is_page_failure(monkeypatch):
+    def boom(*a, **k):
+        raise TimeoutError()
+
+    monkeypatch.setattr(fetch_url.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(fetch_url, "_service_base", lambda: "http://svc")
+    status, _, _ = fetch_url.fetch("http://x")
+    assert status.startswith("FAILED (client timeout")

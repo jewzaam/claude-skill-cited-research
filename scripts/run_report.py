@@ -449,6 +449,8 @@ def main() -> None:
         since=args.since,
         rates_path=Path(args.rates) if args.rates else None,
     )
+    # Windows consoles default to cp1252; the report contains non-ASCII.
+    sys.stdout.reconfigure(encoding="utf-8")
     print(report)
 
     # The report is a durable artifact, not just terminal output: it ships beside
@@ -464,7 +466,7 @@ def main() -> None:
             "Lines marked `!` are findings to fix or disclose.\n\n"
             "```\n" + report + "\n```\n"
         )
-        target.write_text(body)
+        target.write_text(body, encoding="utf-8")
         print(f"\nwrote {target}", file=sys.stderr)
     if not slug_root.is_dir() and not deliverable.is_dir():
         print(

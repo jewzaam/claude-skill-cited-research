@@ -102,7 +102,9 @@ def _sleep_backoff(attempt: int) -> None:
     time.sleep(RETRY_BASE_SECONDS * (2**attempt) + random.uniform(0, 1))
 
 
-def with_retry(call, describe: str, attempts: int = RETRY_ATTEMPTS):
+def with_retry(
+    call, describe: str, attempts: int = RETRY_ATTEMPTS, retry_empty: bool = True
+):
     """Call `call` until it returns something truthy, then return it.
 
     An empty result is retried, not just an exception: ddgs reports a
@@ -111,12 +113,16 @@ def with_retry(call, describe: str, attempts: int = RETRY_ATTEMPTS):
     both is cheap and the zero-hit case simply fails three times instead of
     one. Raises RuntimeError carrying the last failure when every attempt
     is exhausted.
+
+    `retry_empty=False` returns an empty result as-is (only exceptions are
+    retried). Metered API engines use it: an empty answer is a real answer,
+    and re-sending it would silently multiply billed requests.
     """
     last: object = "no results"
     for attempt in range(attempts):
         try:
             out = call()
-            if out:
+            if out or not retry_empty:
                 return out
             last = "no results"
         except Exception as e:  # noqa: BLE001 — the caller decides what a failure means
@@ -520,7 +526,12 @@ def search_api(name: str, query: str, limit: int) -> dict:
     # Raises straight away when the credential is missing — retrying cannot fix it.
     url, headers, parser = _api_request(name, query, limit)
     try:
-        hits, err = with_retry(lambda: parser(_get_json(url, headers)), name), ""
+        hits, err = (
+            with_retry(
+                lambda: parser(_get_json(url, headers)), name, retry_empty=False
+            ),
+            "",
+        )
     except RuntimeError as e:
         hits, err = [], str(e)[:200]
     results = [{**h, "wave": label, "backends": name} for h in hits[:limit]]
@@ -685,7 +696,21 @@ def run_health(limit: int = 3) -> int:
         alive.append(backend)
         print(f"{backend:12} OK    ({len(urls)} results)")
 
-    total = len(backends)
+    # API engines are not ddgs backends but they are search samples too; one
+    # request each (metered), no retry on an empty answer.
+    api_names = [n for n in configured_engines() if n != "ddg"]
+    api_alive = []
+    for name in api_names:
+        probe = search_api(name, query, limit)
+        if probe["results"]:
+            api_alive.append(name)
+            print(f"{name:12} OK    ({len(probe['results'])} results, API)")
+        else:
+            err = probe["coverage"]["waves_failed"][0]["error"]
+            print(f"{name:12} FAIL  {err[:80]}")
+
+    total = len(backends) + len(api_names)
+    alive = alive + api_alive
     print(f"\nalive: {len(alive)}/{total} — {','.join(alive) or 'none'}")
     if shadowed:
         print(
@@ -700,8 +725,10 @@ def run_health(limit: int = 3) -> int:
             file=sys.stderr,
         )
         return 1
-    usable = [b for b in alive if b not in NON_WEB_BACKENDS]
+    usable = [b for b in alive if b not in NON_WEB_BACKENDS and b not in api_alive]
     print(f"suggested --backends {','.join(usable or alive)}")
+    if api_alive:
+        print(f"API engines alive: {','.join(api_alive)} (use --engines auto)")
     return 0
 
 

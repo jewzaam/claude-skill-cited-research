@@ -70,6 +70,11 @@ MAX_OCR_PAGES = 20
 # source and supports no claim made on the page.
 MIN_HTML_CHARS = 200
 
+# A short page that mentions cookies or JavaScript is a consent/challenge shell
+# (e.g. Optica DOI pages, ~800 bytes) even when it clears MIN_HTML_CHARS.
+SHELL_MAX_CHARS = 1500
+SHELL_MARKERS = ("cookie", "enable javascript", "javascript is required")
+
 # The service caps responses at 8 MB and upstream reads at 30 s. Allow
 # headroom past its own timeout so a slow upstream surfaces as the service's
 # own `502 upstream error:` rather than a client-side timeout here, which
@@ -440,7 +445,12 @@ def check_service() -> int:
         body = _read_error_body(e)
         print(_classify_denial(e.code, body, base), file=sys.stderr)
         return 3
+    except TimeoutError:
+        # A slow upstream is a page-level failure, not a dead service.
+        return f"FAILED (client timeout after {TIMEOUT_SECONDS}s)", "", b""
     except (urllib.error.URLError, OSError) as e:
+        if isinstance(getattr(e, "reason", None), TimeoutError):
+            return f"FAILED (client timeout after {TIMEOUT_SECONDS}s)", "", b""
         print(OFFLINE_MESSAGE.format(addr=base), file=sys.stderr)
         print(f"({e})", file=sys.stderr)
         return 3
@@ -518,7 +528,12 @@ def fetch(url: str) -> tuple[str, str, bytes]:
         # HTML error pages, and an embedded newline would split the single-line
         # `# Status:` header and spill markup into the header block.
         return f"FAILED ({e.code}: {_one_line(stripped)})", "", b""
+    except TimeoutError:
+        # A slow upstream is a page-level failure, not a dead service.
+        return f"FAILED (client timeout after {TIMEOUT_SECONDS}s)", "", b""
     except (urllib.error.URLError, OSError) as e:
+        if isinstance(getattr(e, "reason", None), TimeoutError):
+            return f"FAILED (client timeout after {TIMEOUT_SECONDS}s)", "", b""
         print(OFFLINE_MESSAGE.format(addr=base), file=sys.stderr)
         print(f"({e})", file=sys.stderr)
         raise SystemExit(3)
@@ -547,7 +562,11 @@ def render(url: str, status: str, ctype: str, raw: bytes) -> str:
         body = raw.decode("utf-8", errors="replace")
         if "html" in lowered:
             body = html_to_text(body)
-            if len(body.strip()) < MIN_HTML_CHARS:
+            stripped_body = body.strip()
+            if len(stripped_body) < MIN_HTML_CHARS or (
+                len(stripped_body) < SHELL_MAX_CHARS
+                and any(m in stripped_body.lower() for m in SHELL_MARKERS)
+            ):
                 status = (
                     f"FAILED (empty after extraction, {len(body.strip())} chars — "
                     "likely a JS-rendered page or a challenge interstitial)"
