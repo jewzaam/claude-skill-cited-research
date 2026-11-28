@@ -63,6 +63,7 @@ Output:
 """
 
 import argparse
+import html
 import json
 import os
 import random
@@ -472,9 +473,9 @@ def parse_brave(payload: dict) -> list[dict]:
     return [
         {
             "url": r["url"],
-            "title": _strip_tags(r.get("title", "")),
+            "title": html.unescape(_strip_tags(r.get("title", ""))),
             # Brave wraps matched terms in <strong>.
-            "snippet": _strip_tags(r.get("description", "")),
+            "snippet": html.unescape(_strip_tags(r.get("description", ""))),
         }
         for r in (payload.get("web") or {}).get("results") or []
         if r.get("url")
